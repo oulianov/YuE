@@ -121,7 +121,12 @@ class SongResult:
 class YuE2Pipeline:
     def __init__(self, model_dir, vae_dir, *, device="auto", memory_budget_gib=24,
                  backend="torch", generation_config=None, verify_hashes=True,
-                 vae_core_frames=None, quantization="none", offload_ar=False, progress=True):
+                 vae_core_frames=None, quantization="none", offload_ar=False, progress=True,
+                 resident_models=False):
+        if not isinstance(resident_models, bool):
+            raise TypeError("resident_models must be True or False")
+        if resident_models and offload_ar:
+            raise ValueError("resident_models requires offload_ar=False")
         if not isinstance(progress, bool):
             raise TypeError("progress must be True or False")
         self.progress = progress
@@ -147,6 +152,9 @@ class YuE2Pipeline:
         self.memory_budget_gib = float(memory_budget_gib)
         self.vae_core_frames = vae_core_frames if vae_core_frames is not None else (512 if memory_budget_gib <= 12 else 1024)
         self.offload_ar = offload_ar
+        # Keep the MoT and VAE on the device between stages instead of swapping
+        # them through CPU memory around every decode.
+        self.resident_models = resident_models
         self.generation_config = generation_config or GenerationConfig()
         self.tokenizer = YuE2TextTokenizer(self.model_dir / "qwen.tiktoken")
         with self._status("Verifying model files"):
@@ -320,10 +328,11 @@ class YuE2Pipeline:
     def decode(self, latents, *, full=False, vae=None):
         from .modeling_vae import YuE2VAE
         with self._status("Loading audio decoder"):
-            if self._model is not None:
-                self._model.to("cpu")
-            if self.device.type == "cuda":
-                torch.cuda.empty_cache()
+            if not self.resident_models:
+                if self._model is not None:
+                    self._model.to("cpu")
+                if self.device.type == "cuda":
+                    torch.cuda.empty_cache()
             if vae is not None:
                 model = YuE2VAE.from_pretrained(vae, decoder_only=True, device=self.device)
             else:
@@ -351,9 +360,11 @@ class YuE2Pipeline:
                     raise ValueError("VAE produced non-finite audio")
                 return audio[0].float().clamp(-1, 1).T.contiguous().numpy()
         finally:
-            model.to("cpu")
-            if self.device.type == "cuda":
-                torch.cuda.empty_cache()
+            # A one-off decoder passed as vae= is never kept resident.
+            if not self.resident_models or vae is not None:
+                model.to("cpu")
+                if self.device.type == "cuda":
+                    torch.cuda.empty_cache()
 
     def effective_config(self, request, abc_sampling=None, semantic_sampling=None):
         config = self.generation_config.to_dict()
@@ -371,7 +382,8 @@ class YuE2Pipeline:
                 "model_dtype": "bfloat16", "vae_dtype": "float32", "vae_decode": "halo_crop",
                 "vae_core_frames": self.vae_core_frames, "vae_halo_frames": 16,
                 "device": str(self.device), "memory_budget_gib": self.memory_budget_gib,
-                "offload_ar": self.offload_ar, "runtime_sha256": self.runtime_sha256,
+                "offload_ar": self.offload_ar, "resident_models": self.resident_models,
+                "runtime_sha256": self.runtime_sha256,
                 "decoder_release": json.loads((self.vae_dir / "config.json").read_text()).get("release_variant"),
                 "validation_status": "unvalidated"}
 

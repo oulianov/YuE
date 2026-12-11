@@ -22,6 +22,7 @@ class Tokenizer:
 def bare_pipe(enabled=True, backend='torch-eager'):
     pipe = object.__new__(YuE2Pipeline)
     pipe.progress, pipe.backend = enabled, backend
+    pipe.resident_models = False
     pipe.tokenizer = Tokenizer()
     pipe.generation_config = GenerationConfig()
     pipe._load_model = lambda **kwargs: object()
@@ -165,6 +166,32 @@ def test_pipeline_passes_acoustic_callbacks_only_when_enabled(enabled, monkeypat
         assert 'Completed Decoding audio: 2/2 chunks' in captured.err
     else:
         assert captured.err == ''
+
+
+@pytest.mark.parametrize('resident', [True, False])
+def test_decode_keeps_models_on_device_only_when_resident(resident):
+    pipe = bare_pipe(False)
+    pipe.resident_models, pipe.vae_core_frames = resident, 1
+    # A non-CPU device makes offloads distinguishable from loads.
+    pipe.device = torch.device('meta')
+    moves = []
+
+    class Module:
+        def __init__(self, name):
+            self.name = name
+
+        def to(self, device):
+            moves.append((self.name, str(device)))
+            return self
+
+        def decode_tiled(self, latent, **kwargs):
+            return torch.zeros(1, 2, 16)
+
+    pipe._model, pipe._vae = Module('mot'), Module('vae')
+    for _ in range(2):
+        assert pipe.decode(torch.zeros(1, 64, 2)).shape == (16, 2)
+    offloads = [move for move in moves if move[1] == 'cpu']
+    assert offloads == ([] if resident else [('mot', 'cpu'), ('vae', 'cpu')] * 2)
 
 
 @pytest.mark.parametrize('command', ['generate', 'batch'])
